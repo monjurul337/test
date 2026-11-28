@@ -1,7 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <!-- Navy tile behind the user-supplied SVG logo (V9): the mark
-         sits on a #000068 canvas, so the adaptive-icon background is
-         the same navy - the logo as supplied. -->
-    <color name="ai_studio_ic_background">#000068</color>
-</resources>
