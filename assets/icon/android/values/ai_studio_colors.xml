@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- White tile behind the final Logo1 mark (v1.24.23): the blue M
+         (#006AEB) + grey J (#6B6C6F) monogram sits on a #FFFFFF
+         canvas, so the adaptive-icon background is the same white.
+         The white is the app icon background, NOT part of the logo. -->
+    <color name="ai_studio_ic_background">#FFFFFF</color>
+</resources>
