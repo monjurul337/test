@@ -1,0 +1,250 @@
+name: Gmail Automation (cron-job.org & Send Now)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  send-mail:
+    name: Run Gmail Automation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Dependencies
+        run: pip install --quiet google-auth google-api-python-client requests
+
+      - name: Send Email from Cloudflare R2 Queue
+        env:
+          GMAIL_CLIENT_ID: ${{ secrets.GMAIL_CLIENT_ID }}
+          GMAIL_CLIENT_SECRET: ${{ secrets.GMAIL_CLIENT_SECRET }}
+          GMAIL_REFRESH_TOKEN: ${{ secrets.GMAIL_REFRESH_TOKEN }}
+        run: |
+          python - << 'PY'
+          from __future__ import annotations
+
+          import base64
+          import json
+          import mimetypes
+          import os
+          import sys
+          import tempfile
+          from datetime import datetime, timezone
+          from email.message import EmailMessage
+          from pathlib import Path
+          from urllib.parse import quote
+
+          import requests
+          from google.auth.transport.requests import Request
+          from google.oauth2.credentials import Credentials
+          from googleapiclient.discovery import build
+          from googleapiclient.http import MediaFileUpload
+
+          R2_WORKER_URL = "https://zedgenew.edwardbales56.workers.dev"
+          R2_DELETE_PROTOCOL = "r2-delete-v1"
+          QUEUE_KEY = "_gmail_auto/queue.json"
+          HISTORY_KEY = "_gmail_auto/history.json"
+          MAX_DIRECT_ATTACHMENT_BYTES = 18 * 1024 * 1024  # 18 MB
+          MAX_QUEUE_FILES = 6
+          MAX_HISTORY_ENTRIES = 50
+          SCOPES = [
+              "https://www.googleapis.com/auth/gmail.send",
+              "https://www.googleapis.com/auth/drive.file",
+          ]
+
+          def build_r2_url(key: str) -> str:
+              encoded = "/".join(quote(p, safe="") for p in key.lstrip("/").split("/"))
+              return f"{R2_WORKER_URL.rstrip('/')}/{encoded}"
+
+          def r2_get_json(key: str, default: dict) -> dict:
+              resp = requests.get(build_r2_url(key), timeout=60)
+              if resp.status_code == 404:
+                  return default
+              resp.raise_for_status()
+              return resp.json()
+
+          def r2_put_json(key: str, data: dict) -> None:
+              body = json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
+              resp = requests.post(
+                  f"{R2_WORKER_URL.rstrip('/')}/",
+                  headers={
+                      "X-File-Name": key,
+                      "X-File-Type": "application/json",
+                  },
+                  data=body,
+                  timeout=60,
+              )
+              resp.raise_for_status()
+
+          def get_creds() -> Credentials:
+              cid = os.environ.get("GMAIL_CLIENT_ID", "").strip()
+              csec = os.environ.get("GMAIL_CLIENT_SECRET", "").strip()
+              rtok = os.environ.get("GMAIL_REFRESH_TOKEN", "").strip()
+              if not all([cid, csec, rtok]):
+                  raise RuntimeError("Missing GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET, or GMAIL_REFRESH_TOKEN secret.")
+              creds = Credentials(
+                  token=None,
+                  refresh_token=rtok,
+                  token_uri="https://oauth2.googleapis.com/token",
+                  client_id=cid,
+                  client_secret=csec,
+                  scopes=SCOPES,
+              )
+              creds.refresh(Request())
+              return creds
+
+          def download_from_r2(file_name: str, dest_dir: Path, file_url: str = "") -> tuple[Path, str]:
+              target_url = file_url.strip() if file_url.strip() else build_r2_url(file_name)
+              resp = requests.get(target_url, stream=True, timeout=180)
+              resp.raise_for_status()
+              dest_path = dest_dir / Path(file_name).name
+              with dest_path.open("wb") as f:
+                  for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                      if chunk:
+                          f.write(chunk)
+              return dest_path, target_url
+
+          def delete_from_r2(file_name: str, file_url: str = "") -> None:
+              target_url = file_url.strip() if file_url.strip() else build_r2_url(file_name)
+              resp = requests.delete(
+                  f"{R2_WORKER_URL.rstrip('/')}/",
+                  headers={
+                      "Content-Type": "application/json",
+                      "X-R2-Delete-Protocol": R2_DELETE_PROTOCOL,
+                  },
+                  json={"url": target_url},
+                  timeout=60,
+              )
+              resp.raise_for_status()
+              payload = resp.json()
+              if not payload.get("ok") or not payload.get("absent"):
+                  raise RuntimeError(f"R2 v19 delete not verified for {file_name}: {payload}")
+
+          def upload_to_drive(drive_service, file_path: Path) -> str:
+              mime_type, _ = mimetypes.guess_type(str(file_path))
+              media = MediaFileUpload(str(file_path), mimetype=mime_type or "application/octet-stream", resumable=True)
+              created = drive_service.files().create(
+                  body={"name": file_path.name},
+                  media_body=media,
+                  fields="id, webViewLink",
+              ).execute()
+              file_id = created["id"]
+              drive_service.permissions().create(
+                  fileId=file_id,
+                  body={"type": "anyone", "role": "reader"},
+              ).execute()
+              return created.get("webViewLink") or f"https://drive.google.com/file/d/{file_id}/view?usp=sharing"
+
+          def append_history(status: str, trigger: str, subject: str, count: int, files_sent: list[str], message: str) -> None:
+              try:
+                  history = r2_get_json(HISTORY_KEY, {"logs": []})
+                  logs = history.get("logs", [])
+                  logs.insert(0, {
+                      "timestamp": datetime.now(timezone.utc).isoformat(),
+                      "status": status,
+                      "trigger": trigger,
+                      "subject": subject,
+                      "recipients_count": count,
+                      "files_sent": files_sent,
+                      "message": message,
+                  })
+                  history["logs"] = logs[:MAX_HISTORY_ENTRIES]
+                  r2_put_json(HISTORY_KEY, history)
+              except Exception as exc:
+                  print(f"[History Warning] Could not save history to R2: {exc}")
+
+          def main() -> int:
+              trigger = os.environ.get("GITHUB_EVENT_NAME", "workflow_dispatch")
+              queue = r2_get_json(QUEUE_KEY, {})
+
+              to_list = [e.strip() for e in queue.get("to", []) if str(e).strip()]
+              cc_list = [e.strip() for e in queue.get("cc", []) if str(e).strip()]
+              bcc_list = [e.strip() for e in queue.get("bcc", []) if str(e).strip()]
+              if not to_list:
+                  msg = "No 'To' recipients saved in R2 queue yet. Skipping."
+                  print(f"[Skip] {msg}")
+                  append_history("skipped", trigger, str(queue.get("subject") or ""), 0, [], msg)
+                  return 0
+
+              queued_files = queue.get("files", [])[:MAX_QUEUE_FILES]
+              subject = str(queue.get("subject") or "Daily Automated Delivery")
+              body_text = str(queue.get("body") or "")
+
+              try:
+                  creds = get_creds()
+                  gmail = build("gmail", "v1", credentials=creds, cache_discovery=False)
+                  drive = build("drive", "v3", credentials=creds, cache_discovery=False)
+                  attached: list[Path] = []
+                  drive_links: list[tuple[str, str, int]] = []
+                  sent_items: list[tuple[str, str]] = []
+
+                  with tempfile.TemporaryDirectory(prefix="r2_dl_") as tmp_dir:
+                      tmp_path = Path(tmp_dir)
+                      for item in queued_files:
+                          fname = item["name"] if isinstance(item, dict) else str(item)
+                          furl = item.get("url", "") if isinstance(item, dict) else ""
+                          print(f"[R2] Downloading {fname}...")
+                          local_file, resolved_url = download_from_r2(fname, tmp_path, file_url=furl)
+                          size_b = local_file.stat().st_size
+                          sent_items.append((fname, resolved_url))
+                          if size_b > MAX_DIRECT_ATTACHMENT_BYTES:
+                              print(f"[Drive] {fname} ({size_b / 1048576:.1f} MB) > 18 MB -> Drive upload")
+                              drive_links.append((local_file.name, upload_to_drive(drive, local_file), size_b))
+                          else:
+                              print(f"[Gmail] {fname} ({size_b / 1048576:.1f} MB) <= 18 MB -> attachment")
+                              attached.append(local_file)
+
+                      msg = EmailMessage()
+                      msg["Subject"] = subject
+                      msg["To"] = ", ".join(to_list)
+                      if cc_list:
+                          msg["Cc"] = ", ".join(cc_list)
+                      if bcc_list:
+                          msg["Bcc"] = ", ".join(bcc_list)
+
+                      full_body = body_text.strip()
+                      if drive_links:
+                          lines = ["", "", "--- Large Files (Google Drive Links) ---"]
+                          for name, link, sb in drive_links:
+                              lines.append(f"- {name} ({sb / 1048576:.1f} MB): {link}")
+                          full_body += "\n".join(lines)
+                      msg.set_content(full_body)
+
+                      for path in attached:
+                          mt, _ = mimetypes.guess_type(str(path))
+                          maintype, subtype = (mt or "application/octet-stream").split("/", 1)
+                          with path.open("rb") as f:
+                              msg.add_attachment(f.read(), maintype=maintype, subtype=subtype, filename=path.name)
+
+                      raw = base64.urlsafe_b64encode(msg.as_bytes()).decode("utf-8")
+                      res = gmail.users().messages().send(userId="me", body={"raw": raw}).execute()
+                      msg_id = res.get("id", "unknown")
+                      print(f"[Gmail] Sent! Message ID: {msg_id}")
+
+                  if queue.get("delete_r2_after_send", True):
+                      for fname, rurl in sent_items:
+                          try:
+                              delete_from_r2(fname, file_url=rurl)
+                              print(f"[R2] Verified delete (r2-delete-v1): {fname}")
+                          except Exception as exc:
+                              print(f"[R2 Warning] Could not delete {fname}: {exc}")
+
+                  if queue.get("clear_queue_after_send", True):
+                      queue["files"] = []
+                      queue["updated_at"] = datetime.now(timezone.utc).isoformat()
+                      r2_put_json(QUEUE_KEY, queue)
+
+                  total_rec = len(to_list) + len(cc_list) + len(bcc_list)
+                  summary = f"Sent (ID: {msg_id}) to {total_rec} recipient(s) with {len(attached)} attachment(s) and {len(drive_links)} Drive link(s)."
+                  append_history("success", trigger, subject, total_rec, [n for n, _ in sent_items], summary)
+                  return 0
+              except Exception as exc:
+                  err = f"Failed to send email: {exc}"
+                  print(f"[Error] {err}", file=sys.stderr)
+                  append_history("failed", trigger, subject, len(to_list) + len(cc_list) + len(bcc_list), [], err)
+                  return 1
+
+          raise SystemExit(main())
+          PY
