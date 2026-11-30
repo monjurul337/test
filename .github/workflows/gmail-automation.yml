@@ -1,0 +1,749 @@
+name: Gmail Automation (cron-job.org & Send Now)
+
+on:
+  workflow_dispatch:
+    inputs:
+      user_id:
+        description: 'Optional Firebase User ID for per-user private folder (gmail/<uid>/)'
+        required: false
+        default: ''
+      slot_time:
+        description: 'Optional schedule time slot (e.g. 14:00)'
+        required: false
+        default: ''
+      override_to:
+        description: 'Optional comma-separated recipient emails for this schedule slot'
+        required: false
+        default: ''
+      override_subject:
+        description: 'Optional custom subject for this schedule slot or one-time date'
+        required: false
+        default: ''
+      override_body:
+        description: 'Optional custom message body for this schedule slot or one-time date'
+        required: false
+        default: ''
+      override_files:
+        description: 'Optional comma-separated file keys to send for this slot/preset'
+        required: false
+        default: ''
+      keep_files:
+        description: 'If true, keep files in Storage for reuse across multiple schedules'
+        required: false
+        default: 'false'
+
+jobs:
+  send-mail:
+    name: Run Gmail Automation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Dependencies
+        run: pip install --quiet google-auth google-api-python-client requests pyzipper
+
+      - name: Send Email from Storage Queue
+        env:
+          GMAIL_CLIENT_ID: ${{ secrets.GMAIL_CLIENT_ID }}
+          GMAIL_CLIENT_SECRET: ${{ secrets.GMAIL_CLIENT_SECRET }}
+          GMAIL_REFRESH_TOKEN: ${{ secrets.GMAIL_REFRESH_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          INPUT_USER_ID: ${{ github.event.inputs.user_id || '' }}
+          INPUT_SLOT_TIME: ${{ github.event.inputs.slot_time || '' }}
+          INPUT_OVERRIDE_TO: ${{ github.event.inputs.override_to || '' }}
+          INPUT_OVERRIDE_SUBJECT: ${{ github.event.inputs.override_subject || '' }}
+          INPUT_OVERRIDE_BODY: ${{ github.event.inputs.override_body || '' }}
+          INPUT_OVERRIDE_FILES: ${{ github.event.inputs.override_files || '' }}
+          INPUT_KEEP_FILES: ${{ github.event.inputs.keep_files || 'false' }}
+        run: |
+          python - << 'PY'
+          from __future__ import annotations
+
+          import base64
+          import html
+          import json
+          import mimetypes
+          import os
+          import random
+          import time
+          import re
+          import sys
+          import tempfile
+          import uuid
+          from datetime import datetime, timedelta, timezone
+          from email.message import EmailMessage
+          from email.utils import formataddr
+          from pathlib import Path
+          from urllib.parse import quote
+
+          import requests
+          from google.auth.transport.requests import Request
+          from google.oauth2.credentials import Credentials
+          from googleapiclient.discovery import build
+          from googleapiclient.http import MediaFileUpload
+
+          R2_WORKER_URL = "https://gmail-auto.graphics21-bd.workers.dev"
+          R2_DELETE_PROTOCOL = "r2-delete-v1"
+          ACTIVE_USER_KEY = "gmail/active_user.json"
+          MAX_DIRECT_ATTACHMENT_BYTES = 18 * 1024 * 1024  # 18 MB cumulative Gmail budget
+          MAX_QUEUE_FILES = 100
+          MAX_HISTORY_ENTRIES = 50
+          SCOPES = [
+              "https://www.googleapis.com/auth/gmail.send",
+              "https://www.googleapis.com/auth/drive.file",
+          ]
+
+          def build_r2_url(key: str) -> str:
+              encoded = "/".join(quote(p, safe="") for p in key.lstrip("/").split("/"))
+              return f"{R2_WORKER_URL.rstrip('/')}/{encoded}"
+
+          def r2_get_json(key: str, default: dict) -> dict:
+              resp = requests.get(build_r2_url(key), timeout=60)
+              if resp.status_code == 404:
+                  return default
+              resp.raise_for_status()
+              return resp.json()
+
+          def r2_put_json(key: str, data: dict) -> None:
+              body = json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
+              resp = requests.post(
+                  f"{R2_WORKER_URL.rstrip('/')}/",
+                  headers={
+                      "X-File-Name": key,
+                      "X-File-Type": "application/json",
+                  },
+                  data=body,
+                  timeout=60,
+              )
+              resp.raise_for_status()
+
+          def resolve_folder_prefix() -> str:
+              uid = re.sub(r"[^a-zA-Z0-9_-]", "", os.environ.get("INPUT_USER_ID", "").strip())
+              if not uid:
+                  active = r2_get_json(ACTIVE_USER_KEY, {})
+                  uid = re.sub(r"[^a-zA-Z0-9_-]", "", str(active.get("uid", "")).strip())
+              if uid:
+                  candidate = f"gmail/{uid}/queue.json"
+                  if r2_get_json(candidate, {}):
+                      return f"gmail/{uid}/"
+              return "gmail/"
+
+          def send_alert(tg_html: str, discord_text: str) -> None:
+              tg_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+              tg_chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+              if tg_token and tg_chat:
+                  try:
+                      requests.post(
+                          f"https://api.telegram.org/bot{tg_token}/sendMessage",
+                          json={
+                              "chat_id": tg_chat,
+                              "text": tg_html,
+                              "parse_mode": "HTML",
+                              "disable_web_page_preview": True,
+                          },
+                          timeout=20,
+                      )
+                  except Exception as exc:
+                      print(f"[Telegram Warning] {exc}")
+
+              discord_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+              if discord_url:
+                  try:
+                      requests.post(discord_url, json={"content": discord_text}, timeout=20)
+                  except Exception as exc:
+                      print(f"[Discord Warning] {exc}")
+
+          def explain_error_bn(exc: Exception) -> str:
+              raw = str(exc)
+              low = raw.lower()
+              if "missing gmail_client_id" in low:
+                  return "GitHub Secrets-এ Google OAuth তথ্য (Client ID / Secret / Refresh Token) সেট করা নেই।"
+              if "invalid_grant" in low or "token has been expired" in low:
+                  return "Google OAuth Refresh Token-এর মেয়াদ শেষ বা বাতিল হয়ে গেছে—নতুন টোকেন সেট করতে হবে।"
+              if "404" in low and "workers.dev" in low:
+                  return "স্টোরেজে ফাইলটি খুঁজে পাওয়া যায়নি (হয়তো আগে মুছে ফেলা হয়েছে)।"
+              if "r2 v19 delete not verified" in low:
+                  return "মেইল গেছে, কিন্তু স্টোরেজ থেকে ফাইল ডিলিট ভেরিফাই হয়নি।"
+              if "quota" in low or "storage" in low:
+                  return "Google Drive অথবা স্টোরেজ কোটা পূর্ণ হয়ে গেছে।"
+              if "timeout" in low or "connection" in low:
+                  return "নেটওয়ার্ক বা সার্ভার কানেকশন টাইমআউট হয়েছে।"
+              return "অপ্রত্যাশিত সার্ভার বা API ত্রুটি ঘটেছে।"
+
+          def explain_error_en(exc: Exception) -> str:
+              raw = str(exc)
+              low = raw.lower()
+              if "missing gmail_client_id" in low:
+                  return "Google OAuth secrets (Client ID / Secret / Refresh Token) are not set in GitHub Secrets."
+              if "invalid_grant" in low or "token has been expired" in low:
+                  return "Google OAuth Refresh Token has expired or been revoked — please generate a new token."
+              if "404" in low and "workers.dev" in low:
+                  return "File not found in Storage (it may have already been removed)."
+              if "r2 v19 delete not verified" in low:
+                  return "Email was sent, but Storage file deletion could not be verified."
+              if "quota" in low or "storage" in low:
+                  return "Google Drive or Storage quota has been exceeded."
+              if "timeout" in low or "connection" in low:
+                  return "Network or server connection timed out."
+              return "An unexpected server or API error occurred."
+
+          def get_creds() -> Credentials:
+              cid = os.environ.get("GMAIL_CLIENT_ID", "").strip()
+              csec = os.environ.get("GMAIL_CLIENT_SECRET", "").strip()
+              rtok = os.environ.get("GMAIL_REFRESH_TOKEN", "").strip()
+              if not all([cid, csec, rtok]):
+                  raise RuntimeError("Missing GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET, or GMAIL_REFRESH_TOKEN secret.")
+              creds = Credentials(
+                  token=None,
+                  refresh_token=rtok,
+                  token_uri="https://oauth2.googleapis.com/token",
+                  client_id=cid,
+                  client_secret=csec,
+                  scopes=SCOPES,
+              )
+              creds.refresh(Request())
+              return creds
+
+          def download_from_r2(file_name: str, dest_dir: Path, file_url: str = "") -> tuple[Path, str]:
+              target_url = file_url.strip() if file_url.strip() else build_r2_url(file_name)
+              resp = requests.get(target_url, stream=True, timeout=180)
+              resp.raise_for_status()
+              dest_path = dest_dir / Path(file_name).name
+              with dest_path.open("wb") as f:
+                  for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                      if chunk:
+                          f.write(chunk)
+              return dest_path, target_url
+
+          def delete_from_r2(file_name: str, file_url: str = "") -> None:
+              target_url = file_url.strip() if file_url.strip() else build_r2_url(file_name)
+              resp = requests.delete(
+                  f"{R2_WORKER_URL.rstrip('/')}/",
+                  headers={
+                      "Content-Type": "application/json",
+                      "X-R2-Delete-Protocol": R2_DELETE_PROTOCOL,
+                  },
+                  json={"url": target_url},
+                  timeout=60,
+              )
+              resp.raise_for_status()
+              payload = resp.json()
+              if not payload.get("ok") or not payload.get("absent"):
+                  raise RuntimeError(f"R2 v19 delete not verified for {file_name}: {payload}")
+
+          def upload_to_drive(drive_service, file_path: Path) -> str:
+              mime_type, _ = mimetypes.guess_type(str(file_path))
+              media = MediaFileUpload(str(file_path), mimetype=mime_type or "application/octet-stream", resumable=True)
+              created = drive_service.files().create(
+                  body={"name": file_path.name},
+                  media_body=media,
+                  fields="id",
+              ).execute()
+              file_id = created["id"]
+              drive_service.permissions().create(
+                  fileId=file_id,
+                  body={"type": "anyone", "role": "reader", "allowFileDiscovery": False},
+                  fields="id",
+              ).execute()
+              # Direct download link with public 'Anyone with the link' access (no permission prompt)
+              return f"https://drive.google.com/uc?export=download&id={file_id}"
+
+          def build_html_email(subject: str, body_text: str, signature: str, drive_links: list[tuple[str, str, int]], pixel_url: str = '', email_theme: str = 'indigo') -> str:
+              esc = html.escape
+              t = (email_theme or 'indigo').strip().lower()
+              if t == 'dark':
+                  outer_bg, card_bg, border_c = '#0f1115', '#181a20', '#2d313d'
+                  hdr_style = 'background:#232734;color:#ffffff;border-bottom:2px solid #5B7CFA;'
+                  body_c, sig_c, accent_c = '#e5e7eb', '#9ca3af', '#5B7CFA'
+                  d_bg, d_bd = '#222530', '#323746'
+              elif t == 'corporate':
+                  outer_bg, card_bg, border_c = '#f8fafc', '#ffffff', '#e2e8f0'
+                  hdr_style = 'background:#ffffff;color:#0f172a;border-top:4px solid #0f172a;border-bottom:1px solid #e2e8f0;'
+                  body_c, sig_c, accent_c = '#1e293b', '#475569', '#0f172a'
+                  d_bg, d_bd = '#f8fafc', '#e2e8f0'
+              else:
+                  outer_bg, card_bg, border_c = '#f3f4f6', '#ffffff', '#e5e7eb'
+                  hdr_style = 'background:#4A5FD0;color:#ffffff;'
+                  body_c, sig_c, accent_c = '#1f2937', '#4b5563', '#4A5FD0'
+                  d_bg, d_bd = '#f4f6ff', '#dbe2ff'
+
+              body_html = esc(body_text.strip()).replace("\n", "<br>")
+              sig_html = ""
+              if signature.strip():
+                  sig_lines = esc(signature.strip()).replace("\n", "<br>")
+                  sig_html = (
+                      f'<div style="margin-top:24px;padding-top:14px;border-top:1px solid {border_c};'
+                      f'color:{sig_c};font-size:13px;line-height:1.6;">{sig_lines}</div>'
+                  )
+              drive_html = ""
+              if drive_links:
+                  chips = []
+                  for name, link, sb in drive_links:
+                      mb = f"{sb / 1048576:.1f} MB"
+                      chips.append(
+                          '<div class="gmail_chip gmail_drive_chip" style="width:100%;max-width:420px;'
+                          'background-color:#f5f5f5;padding:7px 10px;margin:6px 0;color:#222222;'
+                          'font-family:Arial,sans-serif;font-weight:bold;font-size:13px;'
+                          'border:1px solid #dddddd;border-radius:6px;line-height:1.2;">'
+                          f'<a href="{esc(link)}" target="_blank" style="display:inline-block;max-width:100%;'
+                          'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-decoration:none;'
+                          'border:none;color:#1155cc;">'
+                          '<img style="vertical-align:middle;border:none;margin-right:6px;" '
+                          'src="https://ssl.gstatic.com/docs/doclist/images/icon_10_generic_list.png" alt="" />'
+                          f'<span dir="ltr" style="vertical-align:middle;">{esc(name)} ({mb})</span>'
+                          '</a></div>'
+                      )
+                  drive_html = '<div style="margin-top:18px;">' + "".join(chips) + '</div>'
+              return (
+                  f'<!DOCTYPE html><html><body style="margin:0;padding:20px;background:{outer_bg};'
+                  'font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Arial,sans-serif;">'
+                  f'<div style="max-width:620px;margin:0 auto;background:{card_bg};border-radius:12px;'
+                  f'border:1px solid {border_c};overflow:hidden;">'
+                  f'<div style="{hdr_style}padding:16px 24px;font-size:16px;font-weight:700;">'
+                  f'{esc(subject)}</div>'
+                  f'<div style="padding:24px;color:{body_c};font-size:14.5px;line-height:1.65;">'
+                  f'{body_html}{drive_html}{sig_html}'
+                  + (f'<img src="{esc(pixel_url)}" width="1" height="1" alt="" style="display:block;border:0;opacity:0;" />' if pixel_url else '')
+                  + '</div></div></body></html>'
+              )
+
+          def append_history(history_key: str, status: str, trigger: str, subject: str, count: int, files_sent: list[str], message: str, track_id: str = '', delivered_files: list[dict] | None = None) -> None:
+              try:
+                  history = r2_get_json(history_key, {"logs": []})
+                  logs = history.get("logs", [])
+                  logs.insert(0, {
+                      "timestamp": datetime.now(timezone.utc).isoformat(),
+                      "status": status,
+                      "trigger": trigger,
+                      "subject": subject,
+                      "recipients_count": count,
+                      "files_sent": files_sent,
+                      "delivered_files": delivered_files or [],
+                      "message": message,
+                      "track_id": track_id,
+                  })
+                  history["logs"] = logs[:MAX_HISTORY_ENTRIES]
+                  r2_put_json(history_key, history)
+              except Exception as exc:
+                  print(f"[History Warning] Could not save history to R2: {exc}")
+
+          def send_one_email(
+              gmail_service,
+              drive_service,
+              drive_cache: dict[str, str],
+              to_addrs: list[str],
+              cc_addrs: list[str],
+              bcc_addrs: list[str],
+              subject: str,
+              body_text: str,
+              signature: str,
+              use_html_email: bool,
+              file_records: list[dict],
+              pixel_url: str = '',
+              from_header: str = '',
+              email_theme: str = 'indigo',
+          ) -> tuple[str, list[str], list[tuple[str, str]]]:
+              attached: list[tuple[Path, str]] = []
+              attached_total_bytes = 0
+              drive_links: list[tuple[str, str, int]] = []
+
+              # Strict All-or-Nothing (Zero Mix, Zero Duplicate):
+              # - If total batch <= 18 MB -> ALL files go ONLY as Gmail attachments at bottom
+              # - If total batch > 18 MB  -> ALL files go ONLY as Google Drive attachment chips
+              total_batch_bytes = sum(rec["size"] for rec in file_records)
+              use_all_drive_chips = total_batch_bytes > MAX_DIRECT_ATTACHMENT_BYTES
+              for rec in file_records:
+                  local_file: Path = rec["path"]
+                  size_b: int = rec["size"]
+                  key: str = rec["name"]
+                  clean_name = re.sub(r"^\d{10,14}_", "", local_file.name) or local_file.name
+                  if use_all_drive_chips:
+                      if key not in drive_cache:
+                          print(f"[Drive] Uploading {clean_name} ({size_b / 1048576:.1f} MB) -> public direct link")
+                          drive_cache[key] = upload_to_drive(drive_service, local_file)
+                      drive_links.append((clean_name, drive_cache[key], size_b))
+                  else:
+                      attached.append((local_file, clean_name))
+                      attached_total_bytes += size_b
+
+              msg = EmailMessage()
+              if from_header:
+                  msg["From"] = from_header
+              msg["Subject"] = subject
+              msg["To"] = ", ".join(to_addrs)
+              if cc_addrs:
+                  msg["Cc"] = ", ".join(cc_addrs)
+              if bcc_addrs:
+                  msg["Bcc"] = ", ".join(bcc_addrs)
+
+              plain_body = body_text.strip()
+              if drive_links:
+                  lines = ["", "", "--- Large Files (Google Drive Links) ---"]
+                  for name, link, sb in drive_links:
+                      lines.append(f"- {name} ({sb / 1048576:.1f} MB): {link}")
+                  plain_body += "\n".join(lines)
+              if signature.strip():
+                  plain_body += f"\n\n--\n{signature.strip()}"
+              msg.set_content(plain_body)
+
+              if use_html_email or drive_links:
+                  html_doc = build_html_email(subject, body_text, signature, drive_links, pixel_url=pixel_url, email_theme=email_theme)
+                  msg.add_alternative(html_doc, subtype="html")
+
+              for path, clean_name in attached:
+                  mt, _ = mimetypes.guess_type(str(path))
+                  maintype, subtype = (mt or "application/octet-stream").split("/", 1)
+                  with path.open("rb") as f:
+                      msg.add_attachment(f.read(), maintype=maintype, subtype=subtype, filename=clean_name)
+
+              raw = base64.urlsafe_b64encode(msg.as_bytes()).decode("utf-8")
+              res = gmail_service.users().messages().send(userId="me", body={"raw": raw}).execute()
+              msg_id = res.get("id", "unknown")
+              sent_names = [r["path"].name for r in file_records]
+              return msg_id, sent_names, [(n, l) for n, l, _ in drive_links]
+
+          def maybe_bundle_protected_zip(file_records: list[dict], dest_dir: Path, zip_enabled: bool, zip_password: str) -> list[dict]:
+              if not zip_enabled or not zip_password or not file_records:
+                  return file_records
+              import pyzipper
+              zip_path = dest_dir / "GmailAuto_Protected.zip"
+              with pyzipper.AESZipFile(zip_path, "w", compression=pyzipper.ZIP_DEFLATED, encryption=pyzipper.WZ_AES) as zf:
+                  zf.setpassword(zip_password.encode("utf-8"))
+                  for rec in file_records:
+                      p: Path = rec["path"]
+                      zf.write(p, arcname=p.name)
+              print(f"[ZIP] Bundled {len(file_records)} file(s) into AES-256 encrypted {zip_path.name}")
+              return [{
+                  "name": "GmailAuto_Protected.zip",
+                  "url": "",
+                  "path": zip_path,
+                  "size": zip_path.stat().st_size,
+                  "targets": [],
+              }]
+
+          def main() -> int:
+              slot_time = os.environ.get("INPUT_SLOT_TIME", "").strip()
+              trigger = f"schedule ({slot_time})" if slot_time else os.environ.get("GITHUB_EVENT_NAME", "workflow_dispatch")
+              prefix = resolve_folder_prefix()
+              queue_key = f"{prefix}queue.json"
+              history_key = f"{prefix}history.json"
+              track_uid = prefix.split('/')[1] if len(prefix.strip('/').split('/')) > 1 else 'default'
+              track_id = uuid.uuid4().hex[:12]
+              pixel_url = f"{R2_WORKER_URL.rstrip('/')}/track/{track_uid}/{track_id}.gif"
+              print(f"[R2 Scope] Using private folder: {prefix}")
+
+              queue = r2_get_json(queue_key, {})
+
+              override_raw = os.environ.get("INPUT_OVERRIDE_TO", "").strip()
+              if override_raw:
+                  to_list = [e.strip() for e in re.split(r"[,;\n]+", override_raw) if e.strip()]
+              else:
+                  to_list = [e.strip() for e in queue.get("to", []) if str(e).strip()]
+              cc_list = [e.strip() for e in queue.get("cc", []) if str(e).strip()]
+              bcc_list = [e.strip() for e in queue.get("bcc", []) if str(e).strip()]
+              if not to_list:
+                  msg = f"No 'To' recipients saved in {queue_key} yet. Skipping."
+                  print(f"[Skip] {msg}")
+                  append_history(history_key, "skipped", trigger, str(queue.get("subject") or ""), 0, [], msg)
+                  return 0
+
+              all_queue_files = queue.get("files", [])[:MAX_QUEUE_FILES]
+              override_files_raw = os.environ.get("INPUT_OVERRIDE_FILES", "").strip()
+              if override_files_raw:
+                  wanted_set = {f.strip() for f in re.split(r"[,;\n]+", override_files_raw) if f.strip()}
+                  queued_files = [
+                      item for item in all_queue_files
+                      if (item["name"] if isinstance(item, dict) else str(item)) in wanted_set
+                  ]
+              else:
+                  queued_files = [
+                      item for item in all_queue_files
+                      if not isinstance(item, dict) or item.get("selected", True)
+                  ]
+              sender_name = str(queue.get("sender_name") or "").strip()
+              override_subject = os.environ.get("INPUT_OVERRIDE_SUBJECT", "").strip()
+              override_body = os.environ.get("INPUT_OVERRIDE_BODY", "").strip()
+              subject = override_subject or str(queue.get("subject") or "Daily Automated Delivery")
+              body_text = override_body or str(queue.get("body") or "")
+              signature = str(queue.get("signature") or "")
+              use_html_email = bool(queue.get("use_html_email", True))
+              email_theme = str(queue.get("email_theme") or "indigo").strip()
+              drip_delay_enabled = bool(queue.get("drip_delay_enabled", False))
+              drip_delay_sec = max(2, min(30, int(queue.get("drip_delay_seconds") or 5)))
+              zip_protect_enabled = bool(queue.get("zip_protect_enabled", False))
+              zip_password = str(queue.get("zip_password") or "").strip()
+
+              try:
+                  creds = get_creds()
+                  gmail = build("gmail", "v1", credentials=creds, cache_discovery=False)
+                  from_header = ""
+                  if sender_name:
+                      try:
+                          profile_email = gmail.users().getProfile(userId="me").execute().get("emailAddress", "")
+                          if profile_email:
+                              from_header = formataddr((sender_name, profile_email))
+                      except Exception:
+                          pass
+                  drive = build("drive", "v3", credentials=creds, cache_discovery=False)
+                  drive_cache: dict[str, str] = {}
+                  downloaded: list[dict] = []
+
+                  with tempfile.TemporaryDirectory(prefix="r2_dl_") as tmp_dir:
+                      tmp_path = Path(tmp_dir)
+                      for item in queued_files:
+                          fname = item["name"] if isinstance(item, dict) else str(item)
+                          furl = item.get("url", "") if isinstance(item, dict) else ""
+                          targets = [
+                              str(t).strip() for t in (item.get("target_emails", []) if isinstance(item, dict) else [])
+                              if str(t).strip()
+                          ]
+                          print(f"[R2] Downloading {fname}...")
+                          local_file, resolved_url = download_from_r2(fname, tmp_path, file_url=furl)
+                          downloaded.append({
+                              "name": fname,
+                              "url": resolved_url,
+                              "path": local_file,
+                              "size": local_file.stat().st_size,
+                              "targets": targets,
+                          })
+
+                      has_per_mail_routing = any(len(r["targets"]) > 0 for r in downloaded)
+                      report_blocks: list[str] = []
+                      all_drive_links: list[tuple[str, str]] = []
+                      sent_msg_ids: list[str] = []
+
+                      if not has_per_mail_routing and not (drip_delay_enabled and len(to_list) > 1):
+                          payload_files = maybe_bundle_protected_zip(downloaded, tmp_path, zip_protect_enabled, zip_password)
+                          msg_id, sent_names, d_links = send_one_email(
+                              gmail, drive, drive_cache,
+                              to_list, cc_list, bcc_list,
+                              subject, body_text, signature, use_html_email, payload_files, pixel_url=pixel_url, from_header=from_header, email_theme=email_theme,
+                          )
+                          sent_msg_ids.append(msg_id)
+                          all_drive_links.extend(d_links)
+                      else:
+                          for idx_r, rcpt in enumerate(to_list):
+                              if drip_delay_enabled and idx_r > 0:
+                                  wait_s = random.uniform(max(1.5, drip_delay_sec - 1.5), drip_delay_sec + 2.0)
+                                  print(f"[Drip] Waiting {wait_s:.1f}s before sending to {rcpt}...")
+                                  time.sleep(wait_s)
+                              rcpt_files = [r for r in downloaded if not r["targets"] or rcpt in r["targets"]]
+                              rcpt_payload = maybe_bundle_protected_zip(rcpt_files, tmp_path, zip_protect_enabled, zip_password)
+                              msg_id, sent_names, d_links = send_one_email(
+                                  gmail, drive, drive_cache,
+                                  [rcpt], cc_list, bcc_list,
+                                  subject, body_text, signature, use_html_email, rcpt_payload, pixel_url=pixel_url, from_header=from_header, email_theme=email_theme,
+                              )
+                              sent_msg_ids.append(msg_id)
+                              for pair in d_links:
+                                  if pair not in all_drive_links:
+                                      all_drive_links.append(pair)
+                              files_str = ", ".join(sent_names) if sent_names else "কোনো ফাইল নেই"
+                              report_blocks.append(f"• {rcpt} → {files_str}")
+
+                  keep_files = os.environ.get("INPUT_KEEP_FILES", "false").strip().lower() == "true"
+                  if not keep_files and queue.get("delete_r2_after_send", False):
+                      for rec in downloaded:
+                          try:
+                              delete_from_r2(rec["name"], file_url=rec["url"])
+                              print(f"[Storage] Verified delete: {rec['name']}")
+                          except Exception as exc:
+                              print(f"[Storage Warning] Could not delete {rec['name']}: {exc}")
+
+                  if not keep_files and queue.get("clear_queue_after_send", True):
+                      sent_keys = {rec["name"] for rec in downloaded}
+                      queue["files"] = [
+                          item for item in all_queue_files
+                          if (item["name"] if isinstance(item, dict) else str(item)) not in sent_keys
+                      ]
+                      queue["updated_at"] = datetime.now(timezone.utc).isoformat()
+                      r2_put_json(queue_key, queue)
+
+                  sent_file_names = [r["path"].name for r in downloaded]
+                  delivered_meta = [
+                      {
+                          "name": r["name"],
+                          "url": r["url"],
+                          "size_bytes": r["size"],
+                          "uploaded_at": datetime.now(timezone.utc).isoformat(),
+                      }
+                      for r in downloaded
+                  ]
+                  total_rec = len(to_list) + len(cc_list) + len(bcc_list)
+                  summary = f"Sent {len(sent_msg_ids)} email(s) to {total_rec} recipient(s) with {len(sent_file_names)} file(s)."
+                  append_history(history_key, "success", trigger, subject, total_rec, sent_file_names, summary, track_id=track_id if use_html_email else "", delivered_files=delivered_meta)
+
+                  report_lang = str(queue.get("report_lang", "bn")).strip().lower()
+                  if report_lang not in ("bn", "en", "both"):
+                      report_lang = "bn"
+                  bd_time = (datetime.now(timezone.utc) + timedelta(hours=6)).strftime("%d %b %Y · %I:%M %p (BD)")
+                  utc_time = datetime.now(timezone.utc).strftime("%d %b %Y · %I:%M %p (UTC)")
+                  esc = html.escape
+                  attach_cnt = max(0, len(sent_file_names) - len(all_drive_links))
+
+                  def _build_success_bn() -> list[str]:
+                      lines = [
+                          "📊 <b>মেইল ডেলিভারি রিপোর্ট</b>",
+                          "👋 <b>হ্যালো মিলন ভাই</b>",
+                          "━━━━━━━━━━━━━━━━━━━━",
+                          "✅ <b>স্ট্যাটাস:</b> সফলভাবে পাঠানো হয়েছে",
+                          f"📅 <b>সময়:</b> {esc(bd_time)}",
+                          f"📝 <b>বিষয়:</b> {esc(subject)}",
+                          f"👥 <b>প্রাপক:</b> {esc(', '.join(to_list))}",
+                      ]
+                      if cc_list:
+                          lines.append(f"📩 <b>CC:</b> {esc(', '.join(cc_list))}")
+                      if bcc_list:
+                          lines.append(f"🔒 <b>BCC:</b> {esc(', '.join(bcc_list))}")
+                      lines.append(f"📎 <b>অ্যাটাচমেন্ট:</b> {attach_cnt} টি · <b>ড্রাইভ চিপ:</b> {len(all_drive_links)} টি")
+                      if has_per_mail_routing:
+                          lines.append("📁 <b>মেইল অনুযায়ী ফাইল:</b>")
+                          for blk in report_blocks:
+                              lines.append(f"  {esc(blk)}")
+                      else:
+                          lines.append("📁 <b>পাঠানো ফাইল:</b>")
+                          if sent_file_names:
+                              for fn in sent_file_names:
+                                  lines.append(f"  • {esc(fn)}")
+                          else:
+                              lines.append("  • কোনো ফাইল নেই")
+                      if all_drive_links:
+                          lines.append("🔗 <b>ডাইরেক্ট ডাউনলোড লিংক:</b>")
+                          for n, l in all_drive_links:
+                              lines.append(f'  • <a href="{esc(l)}">{esc(n)}</a>')
+                      lines.extend([
+                          "🎯 <b>ডেলিভারি স্ট্যাটাস (100%)</b>",
+                          "⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 100%",
+                          "🔄 <i>বিস্তারিত রিপোর্ট অ্যাপের Logs ট্যাবে</i>",
+                      ])
+                      return lines
+
+                  def _build_success_en() -> list[str]:
+                      lines = [
+                          "📊 <b>Email Delivery Report</b>",
+                          f"👋 <b>Hello {esc(sender_name or 'there')}</b>",
+                          "━━━━━━━━━━━━━━━━━━━━",
+                          "✅ <b>Status:</b> Delivered successfully",
+                          f"📅 <b>Time:</b> {esc(utc_time)}",
+                          f"📝 <b>Subject:</b> {esc(subject)}",
+                          f"👥 <b>Recipients:</b> {esc(', '.join(to_list))}",
+                      ]
+                      if cc_list:
+                          lines.append(f"📩 <b>CC:</b> {esc(', '.join(cc_list))}")
+                      if bcc_list:
+                          lines.append(f"🔒 <b>BCC:</b> {esc(', '.join(bcc_list))}")
+                      lines.append(f"📎 <b>Attachments:</b> {attach_cnt} · <b>Drive Chips:</b> {len(all_drive_links)}")
+                      if has_per_mail_routing:
+                          lines.append("📁 <b>Files by Recipient:</b>")
+                          for blk in report_blocks:
+                              lines.append(f"  {esc(blk)}")
+                      else:
+                          lines.append("📁 <b>Files Sent:</b>")
+                          if sent_file_names:
+                              for fn in sent_file_names:
+                                  lines.append(f"  • {esc(fn)}")
+                          else:
+                              lines.append("  • No files attached")
+                      if all_drive_links:
+                          lines.append("🔗 <b>Direct Download Links:</b>")
+                          for n, l in all_drive_links:
+                              lines.append(f'  • <a href="{esc(l)}">{esc(n)}</a>')
+                      lines.extend([
+                          "🎯 <b>Delivery Status (100%)</b>",
+                          "⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 100%",
+                          "🔄 <i>View full details in the app's Logs tab</i>",
+                      ])
+                      return lines
+
+                  if report_lang == "en":
+                      tg_msg = "\n".join(_build_success_en())
+                      dc_msg = f"✅ Email Delivery Report ({utc_time})\nSubject: {subject}\n{summary}"
+                  elif report_lang == "both":
+                      tg_msg = "\n".join(_build_success_en() + ["", "━━━━━━━━━━━━━━━━━━━━", ""] + _build_success_bn())
+                      dc_msg = f"✅ Email Delivery Report ({utc_time} / {bd_time})\nSubject: {subject}\n{summary}"
+                  else:
+                      tg_msg = "\n".join(_build_success_bn())
+                      dc_msg = f"✅ মেইল ডেলিভারি রিপোর্ট ({bd_time})\nবিষয়: {subject}\n{summary}"
+
+                  send_alert(tg_msg, dc_msg)
+                  return 0
+              except Exception as exc:
+                  err = f"Failed to send email: {exc}"
+                  print(f"[Error] {err}", file=sys.stderr)
+                  append_history(history_key, "failed", trigger, subject, len(to_list) + len(cc_list) + len(bcc_list), [], err)
+                  report_lang = str(queue.get("report_lang", "bn")).strip().lower()
+                  if report_lang not in ("bn", "en", "both"):
+                      report_lang = "bn"
+                  bd_time = (datetime.now(timezone.utc) + timedelta(hours=6)).strftime("%d %b %Y · %I:%M %p (BD)")
+                  utc_time = datetime.now(timezone.utc).strftime("%d %b %Y · %I:%M %p (UTC)")
+                  esc = html.escape
+                  reason_bn = explain_error_bn(exc)
+                  reason_en = explain_error_en(exc)
+                  queued_names = [Path(i["name"] if isinstance(i, dict) else str(i)).name for i in queued_files]
+
+                  def _build_fail_bn() -> list[str]:
+                      lines = [
+                          "📊 <b>মেইল ডেলিভারি রিপোর্ট</b>",
+                          "👋 <b>হ্যালো মিলন ভাই</b>",
+                          "━━━━━━━━━━━━━━━━━━━━",
+                          "❌ <b>স্ট্যাটাস:</b> মেইল পাঠানো ব্যর্থ হয়েছে",
+                          f"📅 <b>সময়:</b> {esc(bd_time)}",
+                          f"📝 <b>বিষয়:</b> {esc(subject)}",
+                          f"👥 <b>প্রাপক:</b> {esc(', '.join(to_list))}",
+                          "📁 <b>কিউ ফাইল:</b>",
+                      ]
+                      if queued_names:
+                          for fn in queued_names:
+                              lines.append(f"  • {esc(fn)}")
+                      else:
+                          lines.append("  • কোনো ফাইল নেই")
+                      lines.extend([
+                          f"⚠️ <b>কারণ:</b> {esc(reason_bn)}",
+                          f"🧾 <b>বিস্তারিত:</b> <code>{esc(str(exc)[:300])}</code>",
+                          "🔄 <i>অ্যাপের Logs ট্যাব থেকে Retry Send করুন</i>",
+                      ])
+                      return lines
+
+                  def _build_fail_en() -> list[str]:
+                      lines = [
+                          "📊 <b>Email Delivery Report</b>",
+                          f"👋 <b>Hello {esc(sender_name or 'there')}</b>",
+                          "━━━━━━━━━━━━━━━━━━━━",
+                          "❌ <b>Status:</b> Email delivery failed",
+                          f"📅 <b>Time:</b> {esc(utc_time)}",
+                          f"📝 <b>Subject:</b> {esc(subject)}",
+                          f"👥 <b>Recipients:</b> {esc(', '.join(to_list))}",
+                          "📁 <b>Queued Files:</b>",
+                      ]
+                      if queued_names:
+                          for fn in queued_names:
+                              lines.append(f"  • {esc(fn)}")
+                      else:
+                          lines.append("  • No files in queue")
+                      lines.extend([
+                          f"⚠️ <b>Reason:</b> {esc(reason_en)}",
+                          f"🧾 <b>Details:</b> <code>{esc(str(exc)[:300])}</code>",
+                          "🔄 <i>Use Retry Send from the app's Logs tab</i>",
+                      ])
+                      return lines
+
+                  if report_lang == "en":
+                      tg_fail = "\n".join(_build_fail_en())
+                      dc_fail = f"❌ Email delivery failed ({utc_time})\nReason: {reason_en}\nDetails: {exc}"
+                  elif report_lang == "both":
+                      tg_fail = "\n".join(_build_fail_en() + ["", "━━━━━━━━━━━━━━━━━━━━", ""] + _build_fail_bn())
+                      dc_fail = f"❌ Email delivery failed ({utc_time})\nReason: {reason_en} / {reason_bn}\nDetails: {exc}"
+                  else:
+                      tg_fail = "\n".join(_build_fail_bn())
+                      dc_fail = f"❌ মেইল পাঠানো ব্যর্থ ({bd_time})\nকারণ: {reason_bn}\nবিস্তারিত: {exc}"
+
+                  send_alert(tg_fail, dc_fail)
+                  return 1
+
+          raise SystemExit(main())
+          PY
