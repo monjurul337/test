@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Dark tile behind the neon-glassy icon (v1.24.32): the icon is
+         a complete squircle (#131836 -&gt; #090C1E -&gt; #040610) and
+         the adaptive foreground is the full squircle render. The
+         background is #090C1E — the SVG's own 48% gradient stop,
+         measured from the icon's edge — so if a launcher mask crops
+         the squircle's corners, the background blends invisibly.
+         Do NOT whiten this: the dark background IS the design. -->
+    <color name="ai_studio_ic_background">#090C1E</color>
+</resources>
