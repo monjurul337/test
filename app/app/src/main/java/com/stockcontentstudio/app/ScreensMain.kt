@@ -1,0 +1,890 @@
+package com.stockcontentstudio.app
+
+import android.content.Intent
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.*
+
+private fun dhakaGreeting(): String {
+    val hr = Calendar.getInstance(TimeZone.getTimeZone("Asia/Dhaka")).get(Calendar.HOUR_OF_DAY)
+    return when {
+        hr in 5..11 -> "Good morning"
+        hr in 12..16 -> "Good afternoon"
+        hr in 17..20 -> "Good evening"
+        else -> "Good night"
+    }
+}
+
+private fun queryDisplayName(ctx: android.content.Context, uri: Uri): String {
+    ctx.contentResolver.query(uri, null, null, null, null)?.use { c ->
+        val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+        if (idx >= 0 && c.moveToFirst()) return c.getString(idx) ?: "asset"
+    }
+    return uri.lastPathSegment?.substringAfterLast('/') ?: "asset"
+}
+
+@Composable
+fun HomeTab(
+    palette: HubPalette,
+    siteEarnings: List<SiteEarning>,
+    queueItems: List<QueueItem>,
+    scheduleEnabled: Boolean,
+    scheduleTime: String,
+    dailyLimit: Int,
+    onOpenUpload: () -> Unit,
+    onOpenEarnings: () -> Unit
+) {
+    val totalAvail = siteEarnings.sumOf { it.available }
+    val pendingCnt = queueItems.count { it.status == "pending" || it.status == "partial_failed" }
+    val countdown = remember(scheduleTime) { computeDhakaCountdown(scheduleTime, System.currentTimeMillis()) }
+
+    LazyColumn(
+        contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 100.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(Brush.linearGradient(listOf(palette.heroStart, palette.heroEnd)))
+                    .border(1.dp, Color(0x44FFC928), RoundedCornerShape(22.dp))
+                    .padding(16.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(dhakaGreeting(), color = palette.gold, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text("Automation Hub", color = Color.White, fontSize = 21.sp, fontWeight = FontWeight.ExtraBold)
+                        Text("$pendingCnt pending in queue", color = Color(0xFFBDB49B), fontSize = 12.sp)
+                        Spacer(Modifier.height(12.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            HubGoldButton("+ Upload", palette, onClick = onOpenUpload)
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(13.dp))
+                                    .background(Color(0x22FFFFFF))
+                                    .border(1.dp, Color(0x44FFC928), RoundedCornerShape(13.dp))
+                                    .clickable { onOpenEarnings() }
+                                    .padding(horizontal = 13.dp, vertical = 11.dp)
+                            ) {
+                                Text("Earnings", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                            }
+                        }
+                    }
+                    DhakaOrbitalClock(gold = palette.gold)
+                }
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0x22FFFFFF))
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (scheduleEnabled) "⏰ Auto: ON · in $countdown" else "⏸ Auto: OFF",
+                        color = if (scheduleEnabled) Color(0xFF34D399) else Color(0xFFFBBF24),
+                        fontSize = 11.sp, fontWeight = FontWeight.Bold
+                    )
+                    Text("$scheduleTime Dhaka · $dailyLimit/day", color = Color(0xFFE5DFCE), fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
+        item {
+            HubCard(palette = palette) {
+                HubSectionHeader("💰 Stock Earnings", palette = palette, actionText = "Open Earnings ›", onAction = onOpenEarnings)
+                siteEarnings.take(4).chunked(2).forEach { row ->
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        row.forEach { se ->
+                            val pct = ((se.available / se.threshold) * 100.0).coerceIn(0.0, 100.0).toInt()
+                            val pInfo = AppCatalog.platforms.firstOrNull { it.id == se.id }
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(palette.cardAlt)
+                                    .border(1.dp, palette.border, RoundedCornerShape(14.dp))
+                                    .padding(10.dp)
+                            ) {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        if (pInfo != null) PlatformBadgeIcon(pInfo, 18)
+                                        Text(se.name, color = palette.text, fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                                    }
+                                    Text("$pct%", color = pInfo?.color ?: palette.gold, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                Text(String.format(Locale.US, "$%.2f", se.available), color = palette.text, fontSize = 19.sp, fontWeight = FontWeight.Black)
+                                Spacer(Modifier.height(5.dp))
+                                LinearProgressIndicator(
+                                    progress = { (se.available / se.threshold).toFloat().coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)),
+                                    color = pInfo?.color ?: palette.gold,
+                                    trackColor = palette.border
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("${se.downloads} sales", color = palette.muted, fontSize = 10.sp)
+                                    Text(if (pInfo?.harPending == true) "HAR Pending" else "● Live", color = if (pInfo?.harPending == true) palette.muted else palette.green, fontSize = 9.5.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                        if (row.size == 1) Spacer(Modifier.weight(1f))
+                    }
+                    Spacer(Modifier.height(8.dp))
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(palette.goldSoft)
+                        .border(1.dp, palette.gold.copy(alpha = 0.3f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("All accounts available", color = palette.text, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text(String.format(Locale.US, "$%.2f", totalAvail), color = palette.gold, fontSize = 14.sp, fontWeight = FontWeight.Black)
+                }
+            }
+        }
+
+        item {
+            HubCard(palette = palette) {
+                HubSectionHeader("📦 Recently Added in Queue", palette = palette, actionText = "Open queue ›", onAction = onOpenUpload)
+                if (queueItems.isEmpty()) {
+                    Text("No files in queue yet.", color = palette.muted, fontSize = 12.sp)
+                } else {
+                    queueItems.take(5).forEach { q ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp).clickable { onOpenUpload() },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            if (q.thumbUrl.isNotBlank()) {
+                                AsyncImage(model = q.thumbUrl, contentDescription = q.fileName, contentScale = ContentScale.Crop, modifier = Modifier.size(42.dp).clip(RoundedCornerShape(9.dp)).background(palette.cardAlt))
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(q.title.ifBlank { q.fileName }, color = palette.text, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(q.contentType, color = palette.muted, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                    SeoScorePill(q.title, q.keywords, palette)
+                                }
+                            }
+                            StatusPill(q.status, palette)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun EarningsTab(
+    palette: HubPalette,
+    siteEarnings: List<SiteEarning>,
+    recentSales: List<SaleItem>,
+    dailyPoints: List<DailyPoint>,
+    bestSellers: List<SaleItem>,
+    contentSplits: List<ContentSplit>,
+    portfolioTotals: Triple<Int, Int, Int>,
+    portfolioItems: List<PortfolioItem>,
+    payouts: List<PayoutItem>
+) {
+    var filterSite by remember { mutableStateOf("all") }
+    var portfolioFilter by remember { mutableStateOf("all") }
+    val filteredSites = remember(siteEarnings, filterSite) { if (filterSite == "all") siteEarnings else siteEarnings.filter { it.id == filterSite } }
+    val filteredSales = remember(recentSales, filterSite) { if (filterSite == "all") recentSales else recentSales.filter { it.platform.contains(filterSite, ignoreCase = true) } }
+    val totalAvail = filteredSites.sumOf { it.available }
+    val totalMonth = filteredSites.sumOf { it.month }
+    val totalAll = filteredSites.sumOf { it.total }
+    val totalDl = filteredSites.sumOf { it.downloads }
+
+    LazyColumn(
+        contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 100.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                HubPill("All Platforms", filterSite == "all", palette, onClick = { filterSite = "all" })
+                siteEarnings.forEach { se ->
+                    val pCol = AppCatalog.platforms.firstOrNull { it.id == se.id }?.color ?: palette.gold
+                    HubPill(se.name, filterSite == se.id, palette, dotColor = pCol, onClick = { filterSite = se.id })
+                }
+            }
+        }
+        item {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                KpiMiniCard("PAYABLE BALANCE", String.format(Locale.US, "$%.2f", totalAvail), Icons.Rounded.AttachMoney, palette, Modifier.weight(1f))
+                KpiMiniCard("THIS MONTH", String.format(Locale.US, "$%.2f", totalMonth), Icons.Rounded.TrendingUp, palette, Modifier.weight(1f))
+            }
+        }
+        item {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                KpiMiniCard("TOTAL REVENUE", String.format(Locale.US, "$%.2f", totalAll), Icons.Rounded.BarChart, palette, Modifier.weight(1f))
+                KpiMiniCard("DOWNLOADS", "$totalDl", Icons.Rounded.Download, palette, Modifier.weight(1f))
+            }
+        }
+        item {
+            HubCard(palette = palette) {
+                HubSectionHeader("📊 Daily Overview", badge = "Stacked", palette = palette)
+                DailyStackedBarChart(dailyPoints, palette)
+            }
+        }
+        item {
+            HubCard(palette = palette) {
+                HubSectionHeader("🏦 Payout Threshold Progress", badge = "Min Cashout", palette = palette)
+                filteredSites.forEach { se ->
+                    val frac = (se.available / se.threshold).toFloat().coerceIn(0f, 1f)
+                    val pInfo = AppCatalog.platforms.firstOrNull { it.id == se.id }
+                    Column(modifier = Modifier.padding(vertical = 6.dp)) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                                if (pInfo != null) PlatformBadgeIcon(pInfo, 20)
+                                Text(se.name, color = palette.text, fontWeight = FontWeight.ExtraBold, fontSize = 13.sp)
+                            }
+                            Text(String.format(Locale.US, "$%.2f / $%.0f (%d%%)", se.available, se.threshold, (frac * 100).toInt()), color = palette.muted, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                        Spacer(Modifier.height(5.dp))
+                        LinearProgressIndicator(
+                            progress = { frac },
+                            modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(4.dp)),
+                            color = pInfo?.color ?: palette.gold,
+                            trackColor = palette.border
+                        )
+                    }
+                }
+            }
+        }
+        item {
+            HubCard(palette = palette) {
+                HubSectionHeader("🌐 Split by Platform", badge = "Revenue Share", palette = palette)
+                val grand = filteredSites.sumOf { it.total }.coerceAtLeast(0.01)
+                filteredSites.forEach { se ->
+                    val pct = ((se.total / grand) * 100.0).toInt()
+                    val pInfo = AppCatalog.platforms.firstOrNull { it.id == se.id }
+                    Row(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                            if (pInfo != null) PlatformBadgeIcon(pInfo, 18)
+                            Text(se.name, color = palette.text, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                        }
+                        Text(String.format(Locale.US, "$%.2f (%d%%)", se.total, pct), color = palette.muted, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+        if (contentSplits.isNotEmpty()) {
+            item {
+                HubCard(palette = palette) {
+                    HubSectionHeader("🎨 Split by Content Type", badge = "By Format", palette = palette)
+                    val totCt = contentSplits.sumOf { it.amount }.coerceAtLeast(0.01)
+                    contentSplits.forEach { cs ->
+                        val frac = (cs.amount / totCt).toFloat().coerceIn(0f, 1f)
+                        Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(cs.type, color = palette.text, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                Text(String.format(Locale.US, "$%.2f · %d dl", cs.amount, cs.downloads), color = palette.muted, fontSize = 11.5.sp)
+                            }
+                            Spacer(Modifier.height(3.dp))
+                            LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)), color = palette.gold, trackColor = palette.border)
+                        }
+                    }
+                }
+            }
+        }
+        if (dailyPoints.isNotEmpty()) {
+            item {
+                HubCard(palette = palette) {
+                    HubSectionHeader("📅 Day by Day", badge = "Last 7d", palette = palette)
+                    dailyPoints.takeLast(7).reversed().forEach { pt ->
+                        Row(modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(pt.label.ifBlank { pt.date }, color = palette.text, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            Text(String.format(Locale.US, "$%.2f", pt.total()), color = palette.gold, fontSize = 12.5.sp, fontWeight = FontWeight.ExtraBold)
+                        }
+                    }
+                }
+            }
+        }
+        item {
+            HubCard(palette = palette) {
+                HubSectionHeader("🧾 Payments History", badge = "${payouts.size} payouts", palette = palette)
+                if (payouts.isEmpty()) {
+                    Text("No payout history synced yet.", color = palette.muted, fontSize = 12.sp)
+                } else {
+                    payouts.take(10).forEach { py ->
+                        Row(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("${py.platform} · ${py.method}".trim(' ', '·'), color = palette.text, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Text("${py.date} · ${py.status}", color = palette.muted, fontSize = 11.sp)
+                            }
+                            Text(String.format(Locale.US, "$%.2f", py.amount), color = palette.green, fontWeight = FontWeight.Black, fontSize = 13.sp)
+                        }
+                    }
+                }
+            }
+        }
+        item {
+            HubCard(palette = palette) {
+                HubSectionHeader("📂 Live Portfolio Status", badge = "✅${portfolioTotals.first} ⏳${portfolioTotals.second} ❌${portfolioTotals.third}", palette = palette)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("all" to "All", "approved" to "✅ Approved", "pending" to "⏳ Pending", "rejected" to "❌ Rejected").forEach { (id, lbl) ->
+                        HubPill(lbl, portfolioFilter == id, palette) { portfolioFilter = id }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                val visPort = portfolioItems.filter { portfolioFilter == "all" || it.status == portfolioFilter }
+                if (visPort.isEmpty()) {
+                    Text("No portfolio items in this filter.", color = palette.muted, fontSize = 12.sp)
+                } else {
+                    visPort.take(15).forEach { pi ->
+                        Column(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(pi.title, color = palette.text, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                StatusPill(pi.status, palette)
+                            }
+                            Text("${pi.platform} · ${pi.mediaType}${if (pi.reason.isNotBlank()) " · ${pi.reason}" else ""}", color = palette.muted, fontSize = 10.5.sp, maxLines = 2)
+                        }
+                    }
+                }
+            }
+        }
+        if (bestSellers.isNotEmpty()) {
+            item {
+                HubCard(palette = palette) {
+                    HubSectionHeader("🏆 Best Sellers & Top Niches", badge = "Top ${bestSellers.size}", palette = palette)
+                    bestSellers.forEach { b ->
+                        Row(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(b.title, color = palette.text, fontSize = 12.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("${b.platform} · ×${b.count} sales", color = palette.muted, fontSize = 11.sp)
+                            }
+                            Text(String.format(Locale.US, "$%.2f", b.amount), color = palette.gold, fontWeight = FontWeight.Black, fontSize = 13.sp)
+                        }
+                    }
+                }
+            }
+        }
+        item {
+            HubCard(palette = palette) {
+                HubSectionHeader("💵 Recent Sales", badge = "${filteredSales.size} items", palette = palette)
+                if (filteredSales.isEmpty()) {
+                    Text("No sales synced yet. Tap Sync Live Earnings in Control.", color = palette.muted, fontSize = 12.sp)
+                } else {
+                    filteredSales.take(20).forEach { s ->
+                        Row(modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(s.title, color = palette.text, fontSize = 12.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("${s.platform} · ${s.date}${if (s.count > 1) " · ×${s.count}" else ""}", color = palette.muted, fontSize = 11.sp)
+                            }
+                            Text(String.format(Locale.US, "+$%.2f", s.amount), color = palette.green, fontWeight = FontWeight.Black, fontSize = 13.sp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun QueueTab(
+    palette: HubPalette,
+    settings: AppSettings,
+    queueItems: List<QueueItem>,
+    lockedSites: Set<String>,
+    formatRules: Map<String, Boolean>,
+    onRefresh: () -> Unit,
+    onNotify: (String) -> Unit
+) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var pickedUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    var contentType by remember { mutableStateOf("VECTOR") }
+    var isAi by remember { mutableStateOf(false) }
+    var isEditorial by remember { mutableStateOf(false) }
+    var includesAudio by remember { mutableStateOf(false) }
+    var seamlessLoop by remember { mutableStateOf(false) }
+    var autoConvertVector by remember { mutableStateOf(true) }
+    var title by remember { mutableStateOf("") }
+    var keywordsText by remember { mutableStateOf("") }
+    var uploading by remember { mutableStateOf(false) }
+    var aiBusy by remember { mutableStateOf(false) }
+    var bulkAiBusy by remember { mutableStateOf(false) }
+    var editingItem by remember { mutableStateOf<QueueItem?>(null) }
+    var statusFilter by remember { mutableStateOf("all") }
+    var searchQuery by remember { mutableStateOf("") }
+    var confirmDeleteAll by remember { mutableStateOf(false) }
+
+    val allowed = remember(contentType, isAi, lockedSites, formatRules) {
+        AppCatalog.getAllowedPlatforms(contentType, isAi, lockedSites, formatRules)
+    }
+    var selectedTargets by remember(allowed) { mutableStateOf(allowed) }
+
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) {
+            pickedUris = uris
+            val firstName = queryDisplayName(ctx, uris.first())
+            contentType = AppCatalog.detectContentType(firstName)
+            if (title.isBlank()) title = firstName.substringBeforeLast('.').replace(Regex("[_-]+"), " ")
+        }
+    }
+
+    val zipPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            scope.launch {
+                uploading = true
+                runCatching {
+                    val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: throw RuntimeException("Cannot read ZIP")
+                    val pairs = AppCatalog.unpackSmartArchive(bytes)
+                    if (pairs.isEmpty()) throw RuntimeException("No valid stock files inside ZIP")
+                    var queued = 0
+                    for (pair in pairs) {
+                        val (r2Key, fileUrl) = ApiClient.uploadToR2(settings, pair.mainName, pair.mainBytes, "application/octet-stream")
+                        var previewUrl = ""
+                        if (pair.previewBytes != null && pair.previewName != null) {
+                            val (_, pUrl) = ApiClient.uploadToR2(settings, pair.previewName, pair.previewBytes, "image/jpeg")
+                            previewUrl = pUrl
+                        }
+                        val ctInfo = AppCatalog.contentTypes.firstOrNull { it.id == pair.contentType } ?: AppCatalog.contentTypes.first()
+                        val tList = AppCatalog.getAllowedPlatforms(pair.contentType, isAi, lockedSites, formatRules).toList()
+                        val itemTitle = pair.mainName.substringBeforeLast('.').replace(Regex("[_-]+"), " ")
+                        val payload = JSONObject().apply {
+                            put("fileName", pair.mainName); put("fileUrl", fileUrl); put("r2Key", r2Key)
+                            if (previewUrl.isNotBlank()) put("previewUrl", previewUrl)
+                            put("title", itemTitle); put("description", itemTitle); put("keywords", JSONArray())
+                            put("contentType", pair.contentType); put("fileSize", AppCatalog.formatBytes(pair.mainBytes.size.toLong()))
+                            put("fileFormat", pair.mainName.substringAfterLast('.', "").uppercase())
+                            put("isAI", isAi); put("isEditorial", isEditorial); put("includesAudio", includesAudio); put("seamlessLoop", seamlessLoop); put("autoConvertVector", autoConvertVector)
+                            put("targets", JSONArray(tList)); put("status", "pending"); put("createdAt", System.currentTimeMillis())
+                        }
+                        ApiClient.fbPost(settings, ctInfo.queueNode, payload.toString())
+                        queued++
+                    }
+                    onNotify("📦 Smart Archive imported $queued asset(s)!")
+                    onRefresh()
+                }.onFailure { onNotify("Archive import error: ${it.message}") }
+                uploading = false
+            }
+        }
+    }
+
+    val kwList = remember(keywordsText) { keywordsText.split(",").map { it.trim() }.filter { it.isNotEmpty() } }
+
+    if (confirmDeleteAll) {
+        AlertDialog(
+            onDismissRequest = { confirmDeleteAll = false },
+            containerColor = palette.card,
+            title = { Text("Delete all ${queueItems.size} queue items?", color = palette.text, fontWeight = FontWeight.ExtraBold) },
+            text = { Text("This removes all queued items from Firebase and Cloudflare R2.", color = palette.muted) },
+            confirmButton = {
+                HubSecondaryButton("Delete All", palette, danger = true) {
+                    confirmDeleteAll = false
+                    scope.launch {
+                        queueItems.forEach { qi ->
+                            if (qi.r2Key.isNotBlank()) ApiClient.deleteFromR2(settings, qi.r2Key)
+                            ApiClient.fbDelete(settings, "${qi.queueNode}/${qi.id}")
+                        }
+                        onNotify("🗑️ Cleared all queue items")
+                        onRefresh()
+                    }
+                }
+            },
+            dismissButton = { HubSecondaryButton("Cancel", palette) { confirmDeleteAll = false } }
+        )
+    }
+
+    editingItem?.let { item ->
+        EditQueueItemDialog(
+            item = item, palette = palette, settings = settings, lockedSites = lockedSites, formatRules = formatRules,
+            onDismiss = { editingItem = null },
+            onSaved = { editingItem = null; onNotify("✅ Updated ${item.fileName}"); onRefresh() },
+            onError = { onNotify(it) }
+        )
+    }
+
+    LazyColumn(
+        contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 100.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            HubCard(palette = palette) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("☁️ Upload & Smart Archive", color = palette.text, fontWeight = FontWeight.ExtraBold, fontSize = 15.sp)
+                    SeoScorePill(title, kwList, palette)
+                }
+                Spacer(Modifier.height(10.dp))
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(palette.inputBg)
+                        .border(1.5.dp, palette.gold.copy(alpha = 0.65f), RoundedCornerShape(16.dp))
+                        .clickable(enabled = !uploading) { filePicker.launch(arrayOf("*/*")) }
+                        .padding(16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Box(
+                        modifier = Modifier.size(40.dp).clip(RoundedCornerShape(11.dp)).background(palette.gold),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = Color.Black, modifier = Modifier.size(22.dp))
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        if (pickedUris.isEmpty()) "Tap to browse stock files" else "${pickedUris.size} file(s) ready to upload",
+                        color = palette.text, fontWeight = FontWeight.ExtraBold, fontSize = 13.5.sp
+                    )
+                    Text("JPG, PNG, EPS, SVG, AI, PSD, MP4, MOV, WAV, MP3", color = palette.muted, fontSize = 10.sp)
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        HubGoldButton("📂 Choose Files", palette, enabled = !uploading) { filePicker.launch(arrayOf("*/*")) }
+                        HubSecondaryButton("📦 Smart ZIP", palette, enabled = !uploading) { zipPicker.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*")) }
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    AppCatalog.contentTypes.forEach { ct ->
+                        HubPill(ct.label, ct.id == contentType, palette, onClick = { contentType = ct.id })
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    HubPill(if (isAi) "✓ AI Generated" else "AI Generated", isAi, palette, accent = Color(0xFFEC4899)) { isAi = !isAi }
+                    HubPill(if (isEditorial) "✓ Editorial" else "Editorial", isEditorial, palette) { isEditorial = !isEditorial }
+                    HubPill(if (includesAudio) "✓ Video Has Audio" else "Video Has Audio", includesAudio, palette) { includesAudio = !includesAudio }
+                    HubPill(if (seamlessLoop) "✓ Seamless Loop" else "Seamless Loop", seamlessLoop, palette) { seamlessLoop = !seamlessLoop }
+                    HubPill(if (autoConvertVector) "✓ Auto EPS 10 + JPG" else "Auto EPS 10 + JPG", autoConvertVector, palette, accent = palette.green) { autoConvertVector = !autoConvertVector }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                AppCatalog.platforms.chunked(2).forEach { row ->
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        row.forEach { p ->
+                            val ok = p.id in allowed
+                            val sel = ok && p.id in selectedTargets
+                            val note = when {
+                                ok && sel -> "Selected for upload"
+                                ok -> "Tap to include"
+                                p.id in lockedSites -> "🔒 Account Locked"
+                                AppCatalog.isFormatPaused(p.id, contentType, formatRules) -> "⏸ Format Paused"
+                                p.harPending -> "Paused (HAR pending)"
+                                isAi && p.id in AppCatalog.aiBlockedPlatforms -> "AI not allowed"
+                                else -> "Unsupported type"
+                            }
+                            PlatformSelectCard(p, sel, ok, note, palette, Modifier.weight(1f)) {
+                                selectedTargets = if (sel) selectedTargets - p.id else selectedTargets + p.id
+                            }
+                        }
+                        if (row.size == 1) Spacer(Modifier.weight(1f))
+                    }
+                    Spacer(Modifier.height(6.dp))
+                }
+
+                Spacer(Modifier.height(6.dp))
+                HubInput(title, { title = it }, "Title (Commercial SEO)", palette, placeholder = "e.g. Modern abstract golden waves background")
+                Spacer(Modifier.height(8.dp))
+                HubInput(keywordsText, { keywordsText = it }, "Keywords (comma-separated)", palette, placeholder = "abstract, gold, wave, modern...", minLines = 2, maxLines = 4)
+
+                Spacer(Modifier.height(12.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    HubSecondaryButton(if (aiBusy) "Generating..." else "✨ AI Metadata", palette, enabled = !aiBusy, modifier = Modifier.weight(1f)) {
+                        val fn = if (pickedUris.isNotEmpty()) queryDisplayName(ctx, pickedUris.first()) else title.ifBlank { "vector_design.eps" }
+                        scope.launch {
+                            aiBusy = true
+                            runCatching {
+                                val (t, _, kws) = ApiClient.generateAiMetadata(settings, fn, contentType)
+                                title = t; keywordsText = kws.joinToString(", ")
+                                onNotify("✨ Generated ${kws.size} SEO keywords")
+                            }.onFailure { onNotify(it.message ?: "AI failed") }
+                            aiBusy = false
+                        }
+                    }
+                    HubGoldButton(if (uploading) "Uploading..." else "Upload Queue", palette, enabled = !uploading && pickedUris.isNotEmpty() && selectedTargets.isNotEmpty(), modifier = Modifier.weight(1f)) {
+                        scope.launch {
+                            uploading = true
+                            var done = 0
+                            val ctInfo = AppCatalog.contentTypes.firstOrNull { it.id == contentType } ?: AppCatalog.contentTypes.first()
+                            val cleanKws = AppCatalog.sanitizeKeywords(kwList)
+                            for (u in pickedUris) {
+                                runCatching {
+                                    val fname = queryDisplayName(ctx, u)
+                                    val mime = ctx.contentResolver.getType(u) ?: "application/octet-stream"
+                                    val bytes = ctx.contentResolver.openInputStream(u)?.use { it.readBytes() } ?: throw RuntimeException("Cannot read file")
+                                    val (r2Key, fileUrl) = ApiClient.uploadToR2(settings, fname, bytes, mime)
+                                    val itemTitle = if (pickedUris.size == 1 && title.isNotBlank()) title.trim() else fname.substringBeforeLast('.').replace(Regex("[_-]+"), " ")
+                                    val payload = JSONObject().apply {
+                                        put("fileName", fname); put("fileUrl", fileUrl); put("r2Key", r2Key)
+                                        put("title", itemTitle); put("description", itemTitle); put("keywords", JSONArray(cleanKws))
+                                        put("contentType", contentType); put("fileSize", AppCatalog.formatBytes(bytes.size.toLong()))
+                                        put("fileFormat", fname.substringAfterLast('.', "").uppercase())
+                                        put("isAI", isAi); put("isEditorial", isEditorial); put("includesAudio", includesAudio); put("seamlessLoop", seamlessLoop); put("autoConvertVector", autoConvertVector)
+                                        put("targets", JSONArray(selectedTargets.toList())); put("status", "pending"); put("createdAt", System.currentTimeMillis())
+                                    }
+                                    ApiClient.fbPost(settings, ctInfo.queueNode, payload.toString())
+                                    done++
+                                }.onFailure { onNotify("Upload error: ${it.message}") }
+                            }
+                            uploading = false; pickedUris = emptyList(); title = ""; keywordsText = ""
+                            onNotify("✅ Queued $done file(s)!"); onRefresh()
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            HubCard(palette = palette) {
+                HubSectionHeader("📋 Queue Assets List", badge = "${queueItems.size} items", palette = palette)
+                HubInput(searchQuery, { searchQuery = it }, "Search Queue", palette, placeholder = "Search by title, filename or keyword...")
+                Spacer(Modifier.height(8.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("all" to "All", "pending" to "Pending", "submitted" to "Submitted", "failed" to "Failed", "partial_failed" to "Partial").forEach { (id, lbl) ->
+                        HubPill(lbl, statusFilter == id, palette) { statusFilter = id }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    HubPill("🧪 Test Gemini", false, palette) {
+                        scope.launch { onNotify(ApiClient.testGeminiKey(settings)) }
+                    }
+                    HubPill("📥 Export CSV", false, palette) {
+                        val csv = AppCatalog.buildMicrostockCsv(queueItems)
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/csv"
+                            putExtra(Intent.EXTRA_SUBJECT, "automation-hub-queue.csv")
+                            putExtra(Intent.EXTRA_TEXT, csv)
+                        }
+                        ctx.startActivity(Intent.createChooser(send, "Export Queue CSV"))
+                    }
+                    if (queueItems.isNotEmpty()) {
+                        HubPill("🗑 Delete All", false, palette, accent = palette.red) { confirmDeleteAll = true }
+                    }
+                }
+            }
+        }
+        item {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("Queue (${queueItems.size})", color = palette.text, fontWeight = FontWeight.ExtraBold, fontSize = 15.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val missingMeta = queueItems.filter { (it.status == "pending" || it.status == "partial_failed") && (it.title.isBlank() || it.keywords.size < 5) }
+                    if (missingMeta.isNotEmpty()) {
+                        HubPill(if (bulkAiBusy) "AI..." else "✨ Bulk AI (${missingMeta.size})", true, palette, enabled = !bulkAiBusy) {
+                            scope.launch {
+                                bulkAiBusy = true
+                                var updated = 0
+                                for (qi in missingMeta) {
+                                    runCatching {
+                                        val (t, d, kws) = ApiClient.generateAiMetadata(settings, qi.fileName, qi.contentType)
+                                        val patch = JSONObject().apply { put("title", t); put("description", d); put("keywords", JSONArray(kws)) }.toString()
+                                        ApiClient.fbPatch(settings, "${qi.queueNode}/${qi.id}", patch)
+                                        updated++
+                                    }
+                                }
+                                bulkAiBusy = false
+                                onNotify("✨ Bulk AI filled $updated/${missingMeta.size} item(s)")
+                                onRefresh()
+                            }
+                        }
+                    }
+                    val failedItems = queueItems.filter { it.status == "failed" || it.status == "partial_failed" }
+                    if (failedItems.isNotEmpty()) {
+                        HubPill("🔄 Retry (${failedItems.size})", true, palette, accent = palette.green) {
+                            scope.launch {
+                                failedItems.forEach { fi -> ApiClient.fbPatch(settings, "${fi.queueNode}/${fi.id}", """{"status":"pending","retryCount":0}""") }
+                                onNotify("🔄 Reset ${failedItems.size} failed item(s)")
+                                onRefresh()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val filteredQueue = queueItems.filter { q ->
+            (statusFilter == "all" || q.status == statusFilter) &&
+            (searchQuery.isBlank() || q.title.contains(searchQuery, true) || q.fileName.contains(searchQuery, true) || q.keywords.any { it.contains(searchQuery, true) })
+        }
+        items(filteredQueue, key = { "${it.queueNode}_${it.id}" }) { q ->
+            HubCard(palette = palette, modifier = Modifier.clickable { editingItem = q }) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (q.thumbUrl.isNotBlank()) {
+                        AsyncImage(model = q.thumbUrl, contentDescription = q.fileName, contentScale = ContentScale.Crop, modifier = Modifier.size(56.dp).clip(RoundedCornerShape(10.dp)).background(palette.cardAlt))
+                    } else {
+                        Box(modifier = Modifier.size(56.dp).clip(RoundedCornerShape(10.dp)).background(palette.cardAlt), contentAlignment = Alignment.Center) {
+                            Text(q.contentType.take(3), color = palette.gold, fontWeight = FontWeight.Black, fontSize = 12.sp)
+                        }
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(q.title.ifBlank { q.fileName }, color = palette.text, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("${q.fileFormat.ifBlank { q.contentType }} ${q.fileSize}".trim() + " · ${q.targets.joinToString(", ")}", color = palette.muted, fontSize = 11.sp, maxLines = 1)
+                        Spacer(Modifier.height(3.dp))
+                        SeoScorePill(q.title, q.keywords, palette)
+                    }
+                    Column(horizontalAlignment = Alignment.End) {
+                        StatusPill(q.status, palette)
+                        Row {
+                            IconButton(modifier = Modifier.size(28.dp), onClick = { editingItem = q }) {
+                                Icon(Icons.Rounded.Edit, contentDescription = "Edit", tint = palette.gold, modifier = Modifier.size(16.dp))
+                            }
+                            IconButton(modifier = Modifier.size(28.dp), onClick = {
+                                scope.launch {
+                                    ApiClient.fbPatch(settings, "${q.queueNode}/${q.id}", """{"pinned":${!q.pinned},"pinnedAt":${System.currentTimeMillis()}}""")
+                                    onRefresh()
+                                }
+                            }) {
+                                Icon(Icons.Rounded.PushPin, contentDescription = "Pin", tint = if (q.pinned) palette.gold else palette.muted, modifier = Modifier.size(16.dp))
+                            }
+                            IconButton(modifier = Modifier.size(28.dp), onClick = {
+                                scope.launch {
+                                    if (q.r2Key.isNotBlank()) ApiClient.deleteFromR2(settings, q.r2Key)
+                                    ApiClient.fbDelete(settings, "${q.queueNode}/${q.id}")
+                                    onNotify("🗑️ Deleted ${q.fileName}")
+                                    onRefresh()
+                                }
+                            }) {
+                                Icon(Icons.Rounded.Delete, contentDescription = "Delete", tint = palette.red, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun EditQueueItemDialog(
+    item: QueueItem,
+    palette: HubPalette,
+    settings: AppSettings,
+    lockedSites: Set<String>,
+    formatRules: Map<String, Boolean>,
+    onDismiss: () -> Unit,
+    onSaved: () -> Unit,
+    onError: (String) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var title by remember(item.id) { mutableStateOf(item.title) }
+    var kwText by remember(item.id) { mutableStateOf(item.keywords.joinToString(", ")) }
+    var targets by remember(item.id) { mutableStateOf(item.targets.toSet()) }
+    var saving by remember { mutableStateOf(false) }
+
+    val allowed = remember(item.contentType, item.isAI, lockedSites, formatRules) {
+        AppCatalog.getAllowedPlatforms(item.contentType, item.isAI, lockedSites, formatRules)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.card,
+        titleContentColor = palette.text,
+        textContentColor = palette.text,
+        title = { Text("Edit ${item.fileName}", fontSize = 15.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SeoScorePill(title, kwText.split(",").map { it.trim() }.filter { it.isNotEmpty() }, palette)
+                HubInput(title, { title = it }, "Title", palette)
+                HubInput(kwText, { kwText = it }, "Keywords", palette, minLines = 3, maxLines = 5)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    AppCatalog.platforms.forEach { pl ->
+                        val ok = pl.id in allowed
+                        HubPill(pl.shortCode, ok && pl.id in targets, palette, enabled = ok, dotColor = pl.color) {
+                            targets = if (pl.id in targets) targets - pl.id else targets + pl.id
+                        }
+                    }
+                }
+                if (item.siteStatuses.isNotEmpty()) {
+                    Text("Site Status:", fontWeight = FontWeight.Bold, fontSize = 11.sp, color = palette.muted)
+                    item.siteStatuses.forEach { (site, st) ->
+                        val err = item.siteErrors[site]
+                        Text("• ${site.uppercase()}: $st${if (!err.isNullOrBlank()) " ($err)" else ""}", fontSize = 11.sp, color = if (st == "submitted") palette.green else palette.red)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            HubGoldButton(if (saving) "Saving..." else "Save", palette, enabled = !saving) {
+                scope.launch {
+                    saving = true
+                    val clean = AppCatalog.sanitizeKeywords(kwText.split(","))
+                    val patch = JSONObject().apply {
+                        put("title", title.trim()); put("description", title.trim())
+                        put("keywords", JSONArray(clean)); put("targets", JSONArray(targets.toList()))
+                    }.toString()
+                    val ok = ApiClient.fbPatch(settings, "${item.queueNode}/${item.id}", patch)
+                    saving = false
+                    if (ok) onSaved() else onError("Failed to save item")
+                }
+            }
+        },
+        dismissButton = {
+            HubSecondaryButton("Cancel", palette, onClick = onDismiss)
+        }
+    )
+}
+
+@Composable
+fun KpiMiniCard(label: String, value: String, icon: ImageVector, palette: HubPalette, modifier: Modifier = Modifier) {
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .background(palette.card)
+            .border(1.dp, palette.border, RoundedCornerShape(16.dp))
+            .padding(12.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(label, color = palette.muted, fontSize = 9.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+            Spacer(Modifier.height(4.dp))
+            Text(value, color = palette.text, fontSize = 19.sp, fontWeight = FontWeight.Black, maxLines = 1)
+        }
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(Brush.linearGradient(listOf(Color(0xFFFFD13B), Color(0xFFF5A600)))),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(icon, contentDescription = null, tint = Color.Black, modifier = Modifier.size(18.dp))
+        }
+    }
+}
