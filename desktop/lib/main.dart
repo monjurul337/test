@@ -1,0 +1,174 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:webview_windows/webview_windows.dart';
+import 'package:window_manager/window_manager.dart';
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+    await windowManager.ensureInitialized();
+    const opts = WindowOptions(
+      size: Size(1400, 880),
+      minimumSize: Size(920, 600),
+      center: true,
+      title: 'Automation Hub · Unified Microstock Content Studio',
+    );
+    await windowManager.waitUntilReadyToShow(opts, () async {
+      await windowManager.show();
+      await windowManager.focus();
+    });
+  }
+  runApp(const AutomationHubWebViewApp());
+}
+
+class AutomationHubWebViewApp extends StatelessWidget {
+  const AutomationHubWebViewApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Automation Hub',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData.dark(useMaterial3: true).copyWith(
+        scaffoldBackgroundColor: const Color(0xFF0A0A0C),
+      ),
+      home: const _DesktopWebViewShell(),
+    );
+  }
+}
+
+class _DesktopWebViewShell extends StatefulWidget {
+  const _DesktopWebViewShell();
+
+  @override
+  State<_DesktopWebViewShell> createState() => _DesktopWebViewShellState();
+}
+
+class _DesktopWebViewShellState extends State<_DesktopWebViewShell> {
+  final WebviewController _controller = WebviewController();
+  HttpServer? _server;
+  bool _ready = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _boot();
+  }
+
+  Future<void> _boot() async {
+    try {
+      final htmlBytes = await rootBundle.load('assets/web/index.html');
+      final htmlData = htmlBytes.buffer.asUint8List();
+
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      _server = server;
+      server.listen((HttpRequest req) {
+        req.response.headers.set('Content-Type', 'text/html; charset=utf-8');
+        req.response.headers.set('Cache-Control', 'no-store');
+        req.response.add(htmlData);
+        req.response.close();
+      });
+
+      await _controller.initialize();
+      await _controller.setBackgroundColor(const Color(0xFF0A0A0C));
+      await _controller.setPopupWindowPolicy(WebviewPopupWindowPolicy.allow);
+      await _controller.loadUrl('http://127.0.0.1:${server.port}/');
+
+      if (mounted) {
+        setState(() => _ready = true);
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _error = e.toString());
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    _server?.close(force: true);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_error != null) {
+      return Scaffold(
+        backgroundColor: const Color(0xFF0A0A0C),
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.error_outline, color: Color(0xFFFFC928), size: 48),
+                const SizedBox(height: 12),
+                const Text(
+                  'WebView2 initialization failed',
+                  style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w800),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  _error!,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: Color(0xFF9A9AA8), fontSize: 13),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    if (!_ready) {
+      return Scaffold(
+        backgroundColor: const Color(0xFF0A0A0C),
+        body: Center(
+          child: Container(
+            width: 300,
+            padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 30),
+            decoration: BoxDecoration(
+              color: const Color(0xFF111115),
+              borderRadius: BorderRadius.circular(24),
+              border: Border.all(color: const Color(0xAAFFC928), width: 1.5),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(18),
+                  child: Image.asset('assets/icon/app_icon_256.png', width: 76, height: 76),
+                ),
+                const SizedBox(height: 16),
+                const Text(
+                  'Welcome back',
+                  style: TextStyle(color: Colors.white, fontSize: 22, fontWeight: FontWeight.w900),
+                ),
+                const SizedBox(height: 16),
+                SizedBox(
+                  width: 170,
+                  child: LinearProgressIndicator(
+                    color: const Color(0xFFFFC928),
+                    backgroundColor: const Color(0x33FFC928),
+                    minHeight: 5,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Scaffold(
+      backgroundColor: const Color(0xFF0A0A0C),
+      body: Webview(_controller),
+    );
+  }
+}
