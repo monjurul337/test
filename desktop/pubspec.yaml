@@ -1,0 +1,26 @@
+name: stock_content_studio_desktop
+description: Automation Hub — Desktop Studio (WebView2 Panel)
+publish_to: "none"
+version: 2.9.56+65
+
+environment:
+  sdk: ">=3.6.0 <4.0.0"
+  flutter: ">=3.27.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  webview_windows: ^0.4.0
+  window_manager: ^0.4.2
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/web/index.html
+    - assets/icon/app_icon_256.png
+    - assets/icon/app_icon_512.png
