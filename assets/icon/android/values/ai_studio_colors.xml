@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Dark tile behind the violet MJ mark, matching the app theme. -->
+    <color name="ai_studio_ic_background">#090C1E</color>
+</resources>
